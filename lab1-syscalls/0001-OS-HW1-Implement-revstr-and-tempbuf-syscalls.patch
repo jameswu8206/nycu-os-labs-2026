@@ -1,0 +1,255 @@
+From 696aa72c9b26bfcca0b49a9e344a56fdcb0f8f4b Mon Sep 17 00:00:00 2001
+From: James Wu <jameswu8206@gmail.com>
+Date: Fri, 30 Oct 2026 13:33:21 +0800
+Subject: [PATCH] OS HW1: Implement revstr and tempbuf syscalls
+
+---
+ include/linux/syscalls.h          |   5 ++
+ include/uapi/asm-generic/unistd.h |   8 +-
+ kernel/Makefile                   |   2 +
+ kernel/revstr.c                   |  41 +++++++++
+ kernel/tempbuf.c                  | 135 ++++++++++++++++++++++++++++++
+ 5 files changed, 190 insertions(+), 1 deletion(-)
+ create mode 100644 kernel/revstr.c
+ create mode 100644 kernel/tempbuf.c
+
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index a34b0f9a9..b5e40332f 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -1385,4 +1385,9 @@ int __sys_getsockopt(int fd, int level, int optname, char __user *optval,
+ 		int __user *optlen);
+ int __sys_setsockopt(int fd, int level, int optname, char __user *optval,
+ 		int optlen);
++
++asmlinkage long sys_revstr(char __user *str, size_t n);
++
++asmlinkage long sys_tempbuf(int mode, void __user *data, size_t size);
++
+ #endif
+diff --git a/include/uapi/asm-generic/unistd.h b/include/uapi/asm-generic/unistd.h
+index 45fa180cc..7e9da4eda 100644
+--- a/include/uapi/asm-generic/unistd.h
++++ b/include/uapi/asm-generic/unistd.h
+@@ -886,8 +886,14 @@ __SYSCALL(__NR_futex_waitv, sys_futex_waitv)
+ #define __NR_set_mempolicy_home_node 450
+ __SYSCALL(__NR_set_mempolicy_home_node, sys_set_mempolicy_home_node)
+ 
++#define __NR_revstr 451
++__SYSCALL(__NR_revstr, sys_revstr)
++
++#define __NR_tempbuf 452
++__SYSCALL(__NR_tempbuf, sys_tempbuf)
++
+ #undef __NR_syscalls
+-#define __NR_syscalls 451
++#define __NR_syscalls 453
+ 
+ /*
+  * 32 bit systems traditionally used different
+diff --git a/kernel/Makefile b/kernel/Makefile
+index d754e0be1..fc2eb64fc 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -66,6 +66,8 @@ obj-$(CONFIG_SMP) += smp.o
+ ifneq ($(CONFIG_SMP),y)
+ obj-y += up.o
+ endif
++obj-y += revstr.o
++obj-y += tempbuf.o
+ obj-$(CONFIG_UID16) += uid16.o
+ obj-$(CONFIG_MODULE_SIG_FORMAT) += module_signature.o
+ obj-$(CONFIG_KALLSYMS) += kallsyms.o
+diff --git a/kernel/revstr.c b/kernel/revstr.c
+new file mode 100644
+index 000000000..dcd369ec6
+--- /dev/null
++++ b/kernel/revstr.c
+@@ -0,0 +1,41 @@
++#include <linux/kernel.h>
++#include <linux/syscalls.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/errno.h>
++
++SYSCALL_DEFINE2(revstr, char __user *, str, size_t, n)
++{
++    char *kbuf;
++    size_t i;
++    char tmp;
++
++    kbuf = kmalloc(n + 1, GFP_KERNEL);
++    if (!kbuf)
++        return -ENOMEM;
++
++    if (copy_from_user(kbuf, str, n)) {
++        kfree(kbuf);
++        return -EFAULT;
++    }
++
++    kbuf[n] = '\0';
++
++    pr_info("The origin string: %s\n", kbuf);
++
++    for (i = 0; i < n / 2; i++) {
++        tmp = kbuf[i];
++        kbuf[i] = kbuf[n - 1 - i];
++        kbuf[n - 1 - i] = tmp;
++    }
++
++    pr_info("The reversed string: %s\n", kbuf);
++
++    if (copy_to_user(str, kbuf, n)) {
++        kfree(kbuf);
++        return -EFAULT;
++    }
++
++    kfree(kbuf);
++    return 0;
++}
+\ No newline at end of file
+diff --git a/kernel/tempbuf.c b/kernel/tempbuf.c
+new file mode 100644
+index 000000000..baa15f364
+--- /dev/null
++++ b/kernel/tempbuf.c
+@@ -0,0 +1,135 @@
++#include <linux/kernel.h>
++#include <linux/syscalls.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/list.h>
++#include <linux/errno.h>
++#include <linux/string.h>
++
++struct tempbuf_entry {
++    struct list_head list;
++    char *data;
++    size_t len;
++};
++//this list exists forever, no matter system call ends or not, even when it's empty
++static LIST_HEAD(tempbuf_list);
++enum tempbuf_mode {
++    TEMPBUF_PRINT = 0,
++    TEMPBUF_ADD = 1,
++    TEMPBUF_REMOVE = 2,
++};
++
++SYSCALL_DEFINE3(tempbuf,
++                int, mode,
++                void __user *, data,
++                size_t, size)
++{
++    if (!data || size == 0)
++        return -EFAULT;
++
++    switch (mode) {
++    case TEMPBUF_ADD: {
++		struct tempbuf_entry *entry;
++		char *kdata;
++
++		kdata = kmalloc(size + 1, GFP_KERNEL);
++		if (!kdata)
++			return -ENOMEM;
++
++		if (copy_from_user(kdata, data, size)) {
++			kfree(kdata);
++			return -EFAULT;
++		}
++
++		kdata[size] = '\0';//string ends with this
++
++		entry = kmalloc(sizeof(*entry), GFP_KERNEL);
++		if (!entry) {
++			kfree(kdata);
++			return -ENOMEM;
++		}
++
++		entry->data = kdata;
++		entry->len = size;
++
++		list_add_tail(&entry->list, &tempbuf_list);
++
++		pr_info("[tempbuf] Added: %s\n", entry->data);
++		//no kfree like revstr since the item lives there
++		return 0;
++	}
++
++    case TEMPBUF_REMOVE:{
++		struct tempbuf_entry *entry, *tmp;
++		char *kdata;
++
++		kdata = kmalloc(size+1,GFP_KERNEL);
++		//not enough memory
++		if(!kdata){
++			return -ENOMEM;
++		}
++		//error case in copy from user input, e.g. bad input
++		if(copy_from_user(kdata,data,size)){
++			kfree(kdata);
++			return -EFAULT;
++		}
++		kdata[size] = '\0';
++		//this act like a for loop
++		//for each entry in the list, check if there is a match
++		list_for_each_entry_safe(entry, tmp, &tempbuf_list, list) {
++			if (entry->len == size &&
++				memcmp(entry->data, kdata, size) == 0) {
++
++				list_del(&entry->list);
++
++				pr_info("[tempbuf] Removed: %s\n", entry->data);
++
++				kfree(entry->data);
++				kfree(entry);
++				kfree(kdata);
++
++				return 0;
++			}
++		}
++
++		kfree(kdata);
++		return -ENOENT;
++	}
++	//trasverse, concat all entry , copy to user, user buff
++    case TEMPBUF_PRINT: {
++		struct tempbuf_entry *entry;
++		//last bit for \0
++		char kbuf[513];
++		size_t pos = 0;
++
++		kbuf[0] = '\0';
++
++		list_for_each_entry(entry, &tempbuf_list, list) {
++			if (pos > 0)
++				kbuf[pos++] = ' ';
++
++			memcpy(kbuf + pos, entry->data, entry->len);
++			pos += entry->len;
++		}
++
++		kbuf[pos] = '\0';
++
++		pr_info("[tempbuf] %s\n", kbuf);
++
++		if (size == 0)
++			return -EFAULT;
++
++		kbuf[min(pos, size - 1)] = '\0';
++
++		if (copy_to_user(data, kbuf, min(pos, size - 1) + 1))
++			return -EFAULT;
++
++		return min(pos, size - 1);
++	}
++
++    default:
++        return -EINVAL;
++    }
++
++    return 0;
++}
+\ No newline at end of file
+-- 
+2.53.0
+
